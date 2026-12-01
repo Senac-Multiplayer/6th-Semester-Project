@@ -24,6 +24,7 @@ namespace PiGame.Gameplay
 
         [Header("Platforms")]
         [SerializeField, Min(0.1f)] private float _dropThroughTimeoutSeconds = 1f;
+        [SerializeField, Min(0f)] private float _platformJumpAssistHeight = 0.15f;
 
         [Header("Jump")]
         [SerializeField] private float _jumpBufferTime;
@@ -86,6 +87,7 @@ namespace PiGame.Gameplay
         private float _dropThroughEndsAt;
         private readonly RaycastHit2D[] _platformHits = new RaycastHit2D[8];
         private readonly ContactPoint2D[] _wallContacts = new ContactPoint2D[8];
+        private readonly Collider2D[] _wallOverlaps = new Collider2D[8];
 
         public bool IsCrouching => _crouching.Value;
         public bool IsGrounded => _isGrounded;
@@ -184,6 +186,7 @@ namespace PiGame.Gameplay
             if (!IsOwner || !IsSpawned)
                 return;
 
+            TryFinishPlatformJump();
             ApplyExtraFallGravity();
         }
         private void ApplyExtraFallGravity()
@@ -240,6 +243,9 @@ namespace PiGame.Gameplay
             int count = _bodyCollider.GetContacts(filter, _wallContacts);
             for (int i = 0; i < count; i++)
             {
+                Collider2D surface = _wallContacts[i].collider;
+                if (surface == _bodyCollider) surface = _wallContacts[i].otherCollider;
+                if (surface == null || surface == _ignoredPlatform || IsOneWayPlatform(surface)) continue;
                 if (Mathf.Abs(_wallContacts[i].normal.x) > 0.5f) return false;
             }
 
@@ -344,12 +350,22 @@ namespace PiGame.Gameplay
 
             UpdateWallCheckPosition();
 
-            Collider2D wall = Physics2D.OverlapCircle(
-                _wallCheck.position,
-                _wallCheckRadius,
-                _wallLayer);
+            var filter = new ContactFilter2D();
+            filter.SetLayerMask(_wallLayer);
+            filter.useTriggers = false;
+            int count = Physics2D.OverlapCircle(_wallCheck.position,
+                _wallCheckRadius, filter, _wallOverlaps);
+            Collider2D wall = null;
+            for (int i = 0; i < count; i++)
+            {
+                Collider2D surface = _wallOverlaps[i];
+                // Ground reúne os sólidos e as plataformas: só os sólidos permitem wall jump.
+                if (surface == _ignoredPlatform || IsOneWayPlatform(surface)) continue;
+                wall = surface;
+                break;
+            }
 
-            bool touchingWall = wall != null && wall != _ignoredPlatform;
+            bool touchingWall = wall != null;
 
             // Detecta o primeiro contato com a parede.
             if (touchingWall && !_isTouchingWall)
@@ -495,6 +511,40 @@ namespace PiGame.Gameplay
                 BeginPlatformPassThrough(hit.collider,
                     hit.point + Vector2.up * Physics2D.defaultContactOffset, true);
                 break;
+            }
+        }
+
+        private void TryFinishPlatformJump()
+        {
+            if (!_isJumping || !_passingPlatformUpwards || !_ignoredPlatform || _platformJumpAssistHeight <= 0f
+                || _isInputBlocked || _hasHorizontalMovementOverride || !_playerState.CanAct
+                || IsCrouching || _rigidbody.linearVelocity.y > 0f) return;
+
+            const float clearance = 0.025f;
+            Bounds body = _bodyCollider.bounds;
+            Vector2 probeStart = new(body.center.x, body.min.y + _platformJumpAssistHeight + clearance);
+            Vector2 probeSize = new(body.size.x * 0.75f, 0.01f);
+            var filter = new ContactFilter2D();
+            filter.SetLayerMask(_groundLayer);
+            filter.useTriggers = false;
+            int count = Physics2D.BoxCast(probeStart, probeSize, 0f, Vector2.down, filter,
+                _platformHits, _platformJumpAssistHeight + clearance);
+
+            for (int i = 0; i < count; i++)
+            {
+                RaycastHit2D hit = _platformHits[i];
+                float gap = hit.point.y - body.min.y;
+                if (hit.collider != _ignoredPlatform || hit.normal.y < 0.8f || hit.distance <= 0f
+                    || gap < 0f || gap > _platformJumpAssistHeight) continue;
+
+                Vector2 position = _rigidbody.position + Vector2.up * (gap + clearance);
+                var destination = new Vector3(position.x, position.y, transform.position.z);
+                if (!InitialSpawnPlacement.CanPlace(_playerState.StandingSpawnBody, destination)) return;
+
+                _rigidbody.position = position;
+                _rigidbody.linearVelocity = new Vector2(_rigidbody.linearVelocity.x, 0f);
+                RestorePlatformCollision();
+                return;
             }
         }
 

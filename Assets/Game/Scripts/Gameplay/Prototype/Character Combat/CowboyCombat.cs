@@ -9,7 +9,7 @@ namespace PiGame.Gameplay
     public class CowboyCombat : NetworkBehaviour, ICharacterCombat
     {
         [SerializeField] private ProjectileDefinition _projectile;
-        [SerializeField, Min(1)] private int _maximumAmmo = 6;
+        [SerializeField, Min(1)] private int _maximumAmmo = 4;
         [SerializeField, Min(0.01f)] private float _reloadSeconds = 1.5f;
         [SerializeField, Min(0f)] private float _shotCooldownSeconds = 0.35f;
         [SerializeField, Min(0f)] private float _projectileSpawnDistance = 0.5f;
@@ -360,14 +360,8 @@ namespace PiGame.Gameplay
 
         private void RefreshAmmoIndicators()
         {
-            for (int index = 0; index < _ammoIndicators.Length; index++)
-            {
-                bool visible = _playerState.CanAct
-                    && index < _ammo.Value;
-                _ammoIndicators[index].color = _playerState.IndicatorColor;
-                _ammoIndicators[index].enabled = visible;
-                _ammoIndicators[index].gameObject.SetActive(visible);
-            }
+            AmmoIndicatorsView.SetIndicators(_ammoIndicators, transform.position.x,
+                _ammo.Value, _playerState.CanAct && _playerState.IndicatorsVisible, _playerState.IndicatorColor);
         }
 
         private void ApplyRollState()

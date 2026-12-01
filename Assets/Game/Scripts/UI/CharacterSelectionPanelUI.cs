@@ -48,6 +48,8 @@ namespace PiGame.UI
 
         [Header("Card appearance")]
         [SerializeField] private CardBackground _cardBackground = CardBackground.GradientWithDetails;
+        [SerializeField, Range(0f, 1f), Tooltip("Brilho das camadas atrás do retrato, sem alterar o personagem ou a moldura.")]
+        private float _cardBackgroundBrightness = 0.75f;
         [SerializeField] private bool _useCharacterBorderColors;
         [SerializeField] private Sprite _bronzeBorder;
         [SerializeField] private Image[] _cardBorders;
@@ -84,6 +86,7 @@ namespace PiGame.UI
         private LobbyInputDeviceKind _lastInputDevice = LobbyInputDeviceKind.Keyboard;
         private Gamepad _lastGamepad;
         private Vector2[] _deviceIconPositions;
+        private Vector2[] _selectionBannerPositions;
         private bool _interactionEnabled = true;
         private int _localPlayerSlot = -1;
         private bool _localPlayerIsReady = true;
@@ -142,7 +145,7 @@ namespace PiGame.UI
                 enabled = false;
                 return;
             }
-            CacheDeviceIconPositions();
+            CacheSlotArtworkPositions();
 
             DisableAutomaticNavigation(_previousCharacterButton);
             DisableAutomaticNavigation(_nextCharacterButton);
@@ -150,13 +153,17 @@ namespace PiGame.UI
             RefreshLegend();
         }
 
-        private void CacheDeviceIconPositions()
+        private void CacheSlotArtworkPositions()
         {
             // O controlador pode renderizar um painel ainda inativo, antes do Awake.
             if (_deviceIconPositions != null) return;
             _deviceIconPositions = new Vector2[_deviceIcons.Length];
             for (int i = 0; i < _deviceIcons.Length; i++)
                 _deviceIconPositions[i] = _deviceIcons[i].rectTransform.anchoredPosition;
+
+            _selectionBannerPositions = new Vector2[_selectionBanners.Length];
+            for (int i = 0; i < _selectionBanners.Length; i++)
+                _selectionBannerPositions[i] = _selectionBanners[i].rectTransform.anchoredPosition;
         }
 
         private void OnEnable()
@@ -271,7 +278,7 @@ namespace PiGame.UI
             bool requireUniqueCharacters)
         {
             if (!enabled) return;
-            CacheDeviceIconPositions();
+            CacheSlotArtworkPositions();
             _connectionView.SetPlayers(players);
             _localPlayerSlot = -1;
             _localPlayerIsReady = true;
@@ -443,6 +450,10 @@ namespace PiGame.UI
             _readyChecks[slot].gameObject.SetActive(player.IsReady);
 
             _slotBackgrounds[slot].color = Color.clear;
+            Color backgroundTint = new Color(_cardBackgroundBrightness, _cardBackgroundBrightness, _cardBackgroundBrightness, 1f);
+            _clanBackgrounds[slot].color = backgroundTint;
+            _clanDetails[slot].color = backgroundTint;
+            _selectionBanners[slot].color = backgroundTint;
             _clanBackgrounds[slot].gameObject.SetActive(character != null);
             _clanDetails[slot].gameObject.SetActive(character != null && _cardBackground != CardBackground.Banner);
             _selectionBanners[slot].gameObject.SetActive(character != null && _cardBackground != CardBackground.GradientWithDetails);
@@ -456,7 +467,11 @@ namespace PiGame.UI
                 _clanDetails[slot].rectTransform.localScale = Vector3.one * character.LobbyDetailsScale;
                 _readyBannerMotifs[slot].sprite = character.LobbyBanner;
                 _readyBannerMotifs[slot].rectTransform.anchoredPosition = character.LobbyReadyBannerOffset;
-                _selectionBanners[slot].sprite = character.LobbyBanner;
+                Image selectionBanner = _selectionBanners[slot];
+                selectionBanner.sprite = character.LobbyBanner;
+                selectionBanner.rectTransform.anchoredPosition = _selectionBannerPositions[slot]
+                    + Vector2.up * character.LobbySelectionBannerOffsetY;
+                selectionBanner.rectTransform.localScale = Vector3.one * character.LobbySelectionBannerScale;
 
                 if (isLocalPlayer)
                 {

@@ -2,6 +2,7 @@ using System.Collections;
 using System;
 using PiGame.Lobby;
 using Unity.Netcode;
+using Unity.Netcode.Components;
 using Unity.Collections;
 using UnityEngine;
 using PiGame.Sound;
@@ -12,6 +13,8 @@ namespace PiGame.Gameplay
     public class NetworkPlayerState : NetworkBehaviour
     {
         [SerializeField] private int _maximumHealth = 3;
+        [SerializeField, Min(0f)] private float _respawnInvulnerabilitySeconds = 2f;
+        [SerializeField, Min(0.01f)] private float _respawnBlinkInterval = 0.1f;
         [SerializeField] private GameObject _deathPropPrefab;
         private GameObject _activeDeathProp;
 
@@ -23,9 +26,26 @@ namespace PiGame.Gameplay
         private readonly NetworkVariable<Color> _indicatorColor =
             new NetworkVariable<Color>(Color.white);
         private readonly NetworkVariable<int> _currentHealth = new NetworkVariable<int>();
-        private readonly NetworkVariable<bool> _isAlive = new NetworkVariable<bool>(true);
+        private struct LifeState : INetworkSerializeByMemcpy, IEquatable<LifeState>
+        {
+            public bool Alive;
+            public Vector3 SpawnPosition;
+
+            public LifeState(bool alive, Vector3 spawnPosition = default)
+            {
+                Alive = alive;
+                SpawnPosition = spawnPosition;
+            }
+
+            public bool Equals(LifeState other) => Alive == other.Alive && SpawnPosition.Equals(other.SpawnPosition);
+        }
+
+        private readonly NetworkVariable<LifeState> _life = new(new LifeState(true));
+        private readonly NetworkVariable<double> _respawnInvulnerabilityEndsAt = new NetworkVariable<double>();
         private readonly NetworkVariable<bool> _matchActive = new NetworkVariable<bool>(false);
         private readonly NetworkVariable<bool> _indicatorsVisible = new NetworkVariable<bool>(true);
+        private readonly NetworkVariable<bool> _initialSpawnPrepared = new(false,
+            NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Owner);
         private readonly NetworkVariable<FixedString64Bytes> _playerName = new NetworkVariable<FixedString64Bytes>();
         private readonly NetworkVariable<double> _abilityReadyAt = new NetworkVariable<double>(-1d);
         private readonly NetworkVariable<float> _abilityCooldownDuration = new NetworkVariable<float>();
@@ -42,11 +62,23 @@ namespace PiGame.Gameplay
         }
 
         private SpriteRenderer[] _spriteRenderers;
+        private const float RespawnTintMultiplier = 0.8f;
+        private const float RemoteHudRevealDelaySeconds = 0.35f;
+        private float _remoteHudRevealAt;
         private SpriteRenderer _bodySpriteRenderer;
+        private Color _healthTint = Color.white;
+        private bool _respawnTintDark;
         private Collider2D[] _colliders;
         private Rigidbody2D _rigidbody;
+        private NetworkTransform _networkTransform;
+        private bool _waitingForRespawnTeleport;
+        private bool _receivedTeleport;
+        private Vector2 _lastTeleportPosition;
         private GeneralPlayerSoundManager _playerSound;
         private Animator _animator;
+        private BoxCollider2D _bodyCollider;
+        public InitialSpawnPlacement.Body StandingSpawnBody { get; private set; }
+        private bool _initialSpawnSimulationAllowed;
         private bool _isInvulnerable;
         private Coroutine _knockbackRoutine;
         private Coroutine _hitAnimationRoutine;
@@ -60,10 +92,13 @@ namespace PiGame.Gameplay
         public Color IndicatorColor => _indicatorColor.Value;
         public int CurrentHealth => _currentHealth.Value;
         public int MaximumHealth => _maximumHealth;
-        public bool IsAlive => _isAlive.Value;
-        public bool IndicatorsVisible => _indicatorsVisible.Value;
-        public bool CanAct => _isAlive.Value && _matchActive.Value;
-        public bool IsInvulnerable => _isInvulnerable;
+        public bool IsAlive => _life.Value.Alive;
+        public Vector3 PositionForSpawnClearance => _waitingForRespawnTeleport ? _life.Value.SpawnPosition : transform.position;
+        public bool IndicatorsVisible => _indicatorsVisible.Value && _remoteHudRevealAt <= 0f && !_waitingForRespawnTeleport;
+        public bool CanAct => IsAlive && _matchActive.Value && !_waitingForRespawnTeleport;
+        public bool IsInitialSpawnPrepared => _initialSpawnPrepared.Value;
+        public bool IsInvulnerable => _isInvulnerable
+            || (IsServer && IsSpawned && NetworkManager.ServerTime.Time < _respawnInvulnerabilityEndsAt.Value);
         public string PlayerName => _playerName.Value.ToString();
         // Negativo indica que a habilidade atual não tem recarga por tempo.
         public float AbilityCooldownRemaining => _abilityReadyAt.Value < 0d ? -1f
@@ -79,7 +114,11 @@ namespace PiGame.Gameplay
             _spriteRenderers = GetComponentsInChildren<SpriteRenderer>(true);
             _colliders = GetComponentsInChildren<Collider2D>(true);
             _rigidbody = GetComponent<Rigidbody2D>();
+            _networkTransform = GetComponent<NetworkTransform>();
             _animator = GetComponent<Animator>();
+            _bodyCollider = GetComponent<BoxCollider2D>();
+            if (_bodyCollider) StandingSpawnBody = new InitialSpawnPlacement.Body(_bodyCollider);
+            if (_rigidbody != null) _rigidbody.simulated = false;
             _playerSound = GetComponent<GeneralPlayerSoundManager>();
         }
 
@@ -91,29 +130,58 @@ namespace PiGame.Gameplay
             _inputDevice.OnValueChanged += HandleInputChanged;
             _indicatorColor.OnValueChanged += HandleColorChanged;
             _currentHealth.OnValueChanged += HandleIntChanged;
-            _isAlive.OnValueChanged += HandleAliveChanged;
+            _life.OnValueChanged += HandleLifeChanged;
             _matchActive.OnValueChanged += HandleBoolChanged;
-            _indicatorsVisible.OnValueChanged += HandleBoolChanged;
+            _indicatorsVisible.OnValueChanged += HandleIndicatorsChanged;
             _playerName.OnValueChanged += HandleNameChanged;
+            _initialSpawnPrepared.OnValueChanged += HandleSpawnPreparedChanged;
 
-            ApplyAlivePresentation(_isAlive.Value);
+            ApplyAlivePresentation(IsAlive);
             ApplyHealthPresentation();
-            UpdateDeathAnimation(_isAlive.Value);
+            UpdateDeathAnimation(IsAlive);
             StateChanged?.Invoke();
+        }
+
+        private void LateUpdate()
+        {
+            if (_remoteHudRevealAt > 0f && Time.unscaledTime >= _remoteHudRevealAt)
+            {
+                _remoteHudRevealAt = 0f;
+                StateChanged?.Invoke();
+            }
+
+            bool dark = false;
+            if (IsSpawned && CanAct)
+            {
+                double remaining = _respawnInvulnerabilityEndsAt.Value - NetworkManager.ServerTime.Time;
+                dark = remaining > 0d
+                    && (long)(remaining / Mathf.Max(0.01f, _respawnBlinkInterval)) % 2 == 0;
+            }
+
+            if (_respawnTintDark == dark) return;
+            _respawnTintDark = dark;
+            ApplyBodyTint();
         }
 
         public override void OnNetworkDespawn()
         {
+            _respawnTintDark = false;
+            ApplyBodyTint();
             _playerSlot.OnValueChanged -= HandleIntChanged;
             _team.OnValueChanged -= HandleTeamChanged;
             _characterId.OnValueChanged -= HandleCharacterChanged;
             _inputDevice.OnValueChanged -= HandleInputChanged;
             _indicatorColor.OnValueChanged -= HandleColorChanged;
             _currentHealth.OnValueChanged -= HandleIntChanged;
-            _isAlive.OnValueChanged -= HandleAliveChanged;
+            _life.OnValueChanged -= HandleLifeChanged;
+            _waitingForRespawnTeleport = false;
+            _receivedTeleport = false;
             _matchActive.OnValueChanged -= HandleBoolChanged;
-            _indicatorsVisible.OnValueChanged -= HandleBoolChanged;
+            _indicatorsVisible.OnValueChanged -= HandleIndicatorsChanged;
+            _remoteHudRevealAt = 0f;
             _playerName.OnValueChanged -= HandleNameChanged;
+            _initialSpawnPrepared.OnValueChanged -= HandleSpawnPreparedChanged;
+            _initialSpawnSimulationAllowed = false;
 
             CleanupDeathProp();
         }
@@ -134,9 +202,41 @@ namespace PiGame.Gameplay
             _inputDevice.Value = playerData.InputDevice;
             _indicatorColor.Value = LobbyTeams.IsValid(playerData.Team) ? LobbyTeams.Color(playerData.Team) : indicatorColor;
             _currentHealth.Value = _maximumHealth;
-            _isAlive.Value = true;
+            _life.Value = new LifeState(true);
             _matchActive.Value = false;
             _isInvulnerable = false;
+            _respawnInvulnerabilityEndsAt.Value = 0d;
+        }
+
+        public IEnumerator PrepareInitialSpawn(float delaySeconds)
+        {
+            if (!IsOwner || !IsSpawned || IsInitialSpawnPrepared) yield break;
+
+            _initialSpawnSimulationAllowed = true;
+            RefreshSpawnPhysics();
+
+            // A espera acompanha os passos da física, inclusive quando o cliente carrega devagar.
+            var physicsStep = new WaitForFixedUpdate();
+            int steps = Mathf.CeilToInt(delaySeconds / Time.fixedDeltaTime);
+            for (int step = 0; step < steps; step++)
+            {
+                yield return physicsStep;
+                if (!IsSpawned || !IsOwner) yield break;
+            }
+
+            ReplicateSpawnPosition();
+            _initialSpawnPrepared.Value = true;
+            _initialSpawnSimulationAllowed = false;
+            RefreshSpawnPhysics();
+        }
+
+        private void HandleSpawnPreparedChanged(bool previous, bool current) => RefreshSpawnPhysics();
+
+        private void RefreshSpawnPhysics()
+        {
+            if (_rigidbody != null)
+                _rigidbody.simulated = IsAlive && !_waitingForRespawnTeleport
+                    && (_initialSpawnSimulationAllowed || IsInitialSpawnPrepared);
         }
 
         public void SetInvulnerableServer(bool isInvulnerable)
@@ -212,7 +312,7 @@ namespace PiGame.Gameplay
 
         public void ApplyDamageServer(int amount, ulong attackerClientId)
         {
-            if (!IsServer || !CanAct || _isInvulnerable || amount <= 0 || !CanReceiveHitFrom(attackerClientId))
+            if (!IsServer || !CanAct || IsInvulnerable || amount <= 0 || !CanReceiveHitFrom(attackerClientId))
             {
                 return;
             }
@@ -234,9 +334,21 @@ namespace PiGame.Gameplay
                 _playerSound.PlayDeathHit();
             }
 
-            _isAlive.Value = false;
+            DefeatServer(attackerClientId, showDeathProp: true);
+        }
+
+        public void HandleArenaExitServer()
+        {
+            if (!IsServer || !IsSpawned || !CanAct) return;
+            _currentHealth.Value = 0;
+            DefeatServer(ulong.MaxValue, showDeathProp: false);
+        }
+
+        private void DefeatServer(ulong attackerClientId, bool showDeathProp)
+        {
+            _life.Value = new LifeState(false);
             _matchActive.Value = false;
-            SpawnDeathProp();
+            if (showDeathProp) SpawnDeathProp();
             if (TryGetComponent<ICharacterCombat>(out var characterCombat))
             {
                 characterCombat.ClearProjectilesServer();
@@ -251,15 +363,6 @@ namespace PiGame.Gameplay
                 return;
             }
             CleanupDeathProp();
-            transform.position = position;
-            if (_rigidbody != null)
-            {
-                _rigidbody.linearVelocity = Vector2.zero;
-            }
-
-            TeleportOwnerRpc(
-                position,
-                RpcTarget.Single(OwnerClientId, RpcTargetUse.Temp));
             
             if(_playerSound != null)
             {
@@ -267,14 +370,30 @@ namespace PiGame.Gameplay
             }
 
             _currentHealth.Value = _maximumHealth;
-            _isAlive.Value = true;
-            _matchActive.Value = true;
+            _respawnInvulnerabilityEndsAt.Value = NetworkManager.ServerTime.Time
+                + Mathf.Max(0f, _respawnInvulnerabilitySeconds);
             _isInvulnerable = false;
+            _life.Value = new LifeState(true, position);
+            _matchActive.Value = true;
             if (TryGetComponent<ICharacterCombat>(out var characterCombat))
             {
                 characterCombat.RefillAmmoServer();
             }
         }
+#if UNITY_EDITOR
+        public void TeleportForMapPlaytest(Vector3 position)
+        {
+            if (!IsServer || !IsOwner || !IsSpawned) return;
+
+            if (IsAlive)
+            {
+                PlaceAtSpawn(position);
+                ReplicateSpawnPosition();
+            }
+            RespawnServer(position);
+        }
+#endif
+
         private void SpawnDeathProp()
         {
             if (_deathPropPrefab != null && _activeDeathProp == null)
@@ -305,20 +424,65 @@ namespace PiGame.Gameplay
                 _activeDeathProp = null;
             }
         }
-        [Rpc(SendTo.SpecifiedInParams)]
-        private void TeleportOwnerRpc(Vector3 position, RpcParams rpcParams)
+
+        private void PlaceAtSpawn(Vector3 position)
         {
             transform.position = position;
-            if (_rigidbody != null)
-            {
-                _rigidbody.linearVelocity = Vector2.zero;
-            }
+            if (!_rigidbody) return;
+            _rigidbody.position = position;
+            _rigidbody.linearVelocity = Vector2.zero;
+            _rigidbody.angularVelocity = 0f;
         }
 
-        private void HandleAliveChanged(bool previousValue, bool currentValue)
+        private void ReplicateSpawnPosition()
         {
-            ApplyAlivePresentation(currentValue);
-            UpdateDeathAnimation(currentValue);
+            if (_networkTransform && _networkTransform.CanCommitToTransform)
+                _networkTransform.Teleport(transform.position, transform.rotation, transform.localScale);
+        }
+
+        private void HandleLifeChanged(LifeState previous, LifeState current)
+        {
+            if (previous.Alive == current.Alive) return;
+
+            if (!current.Alive)
+            {
+                _receivedTeleport = false;
+                _waitingForRespawnTeleport = false;
+            }
+            else if (_networkTransform is PlayerNetworkTransform && !_networkTransform.CanCommitToTransform)
+            {
+                // Observers wait for the teleport to clear the old interpolation state.
+                _waitingForRespawnTeleport = !HasReceivedRespawnTeleport(current.SpawnPosition);
+                if (!_waitingForRespawnTeleport) PlaceAtSpawn(current.SpawnPosition);
+            }
+            else
+            {
+                PlaceAtSpawn(current.SpawnPosition);
+                ReplicateSpawnPosition();
+            }
+
+            RefreshLifePresentation();
+        }
+
+        public void NotifyPositionTeleported(Vector3 position)
+        {
+            _lastTeleportPosition = position;
+            _receivedTeleport = true;
+            if (!_waitingForRespawnTeleport || !HasReceivedRespawnTeleport(_life.Value.SpawnPosition)) return;
+
+            PlaceAtSpawn(_life.Value.SpawnPosition);
+            _waitingForRespawnTeleport = false;
+            RefreshLifePresentation();
+        }
+
+        private bool HasReceivedRespawnTeleport(Vector3 position) =>
+            _receivedTeleport && (_lastTeleportPosition - (Vector2)position).sqrMagnitude < 0.0001f;
+
+        private void RefreshLifePresentation()
+        {
+            bool visible = IsAlive && !_waitingForRespawnTeleport;
+            ApplyAlivePresentation(visible);
+            UpdateDeathAnimation(visible);
             StateChanged?.Invoke();
         }
 
@@ -338,14 +502,11 @@ namespace PiGame.Gameplay
             }
 
             foreach (Collider2D playerCollider in _colliders)
-            {
                 playerCollider.enabled = isAlive;
-                Debug.Log("Sumiu Colisou");
-            }
 
             if (_rigidbody != null)
             {
-                _rigidbody.simulated = isAlive;
+                RefreshSpawnPhysics();
             }
         }
 
@@ -392,9 +553,18 @@ namespace PiGame.Gameplay
                 ? (float)_currentHealth.Value / _maximumHealth
                 : 0f;
             Color damageColor = new Color(0.55f, 0.18f, 0.18f, 1f);
-            Color playerColor = Color.Lerp(damageColor, Color.white, healthRatio);
+            _healthTint = Color.Lerp(damageColor, Color.white, healthRatio);
+            ApplyBodyTint();
+        }
 
-            _bodySpriteRenderer.color = playerColor;
+        private void ApplyBodyTint()
+        {
+            float multiplier = _respawnTintDark ? RespawnTintMultiplier : 1f;
+            _bodySpriteRenderer.color = new Color(
+                _healthTint.r * multiplier,
+                _healthTint.g * multiplier,
+                _healthTint.b * multiplier,
+                _healthTint.a);
         }
 
         private void HandleCharacterChanged(
@@ -413,6 +583,12 @@ namespace PiGame.Gameplay
 
         private void HandleColorChanged(Color previousValue, Color currentValue)
         {
+            StateChanged?.Invoke();
+        }
+
+        private void HandleIndicatorsChanged(bool previousValue, bool currentValue)
+        {
+            _remoteHudRevealAt = currentValue && !IsOwner ? Time.unscaledTime + RemoteHudRevealDelaySeconds : 0f;
             StateChanged?.Invoke();
         }
 
